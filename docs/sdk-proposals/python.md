@@ -56,8 +56,8 @@ Behavioral parity with Go and JS:
 | Custom transport | `*http.Client` | `fetch` | `http.client.HTTPConnection` |
 | Connection reuse | pooled by `http.DefaultTransport` | pooled by `fetch` | persistent keep-alive connection |
 | Proxy from environment | `http.ProxyFromEnvironment` | runtime-dependent | `urllib.request.getproxies()` + `set_tunnel()` |
-| Redirects | followed, `Authorization` stripped cross-host | followed | **never followed** (see open question 2) |
-| Cancellation | `context.Context` | `AbortSignal` | per-call `timeout` (see open question 3) |
+| Redirects | followed, `Authorization` stripped cross-host | followed | followed, `Authorization` stripped cross-host |
+| Cancellation | `context.Context` | `AbortSignal` | per-call `timeout` (see open question 2) |
 | Errors | sentinel errors + `*APIError` | `YilyError` with `code` + `APIError` | `YilyError` with `code` + `APIError` |
 
 ## 4. Repository and Structure
@@ -353,9 +353,15 @@ Measured against a local `ThreadingHTTPServer`, three sequential requests produc
 
 `urllib.request` sets `Connection: close` on every request, so it cannot keep a connection alive. `http.client` speaks HTTP/1.1 keep-alive and reuses the socket, matching Go's `http.DefaultTransport` and the JS SDK's `fetch`. Using it keeps the SDK dependency-free *and* achieves connection parity with the other SDKs.
 
-A second benefit: `http.client` never follows redirects, whereas `urllib.request` follows them by default. The refusal of `3xx` responses is therefore a property of the transport rather than a handler installed to disable a default.
+A second reason concerns redirects. The Go SDK follows them but drops `Authorization` when the target is not the same host, so the token is never sent to a third party. `urllib.request` follows redirects **and forwards the token across hosts**, measured against two local servers on different hostnames:
 
-The one capability `http.client` lacks is proxy discovery, which §10.3 restores explicitly.
+```text
+Authorization received at the redirect target: 'Bearer yily_SECRET_TOKEN'
+```
+
+Matching Go therefore requires implementing the redirect hop explicitly. `http.client` never follows redirects on its own, which makes it the right layer for that: the SDK sees each `3xx`, decides whether to follow, and controls exactly which headers are carried over (§10.3).
+
+The one capability `http.client` lacks is proxy discovery, which §10.4 restores explicitly.
 
 ### 10.2. Transport
 
@@ -385,13 +391,26 @@ with self._lock:
 - **Stale connections**: a server or proxy may close an idle keep-alive connection. When a request fails with `http.client.RemoteDisconnected`, `BadStatusLine` or `ConnectionError` **before any response byte is read**, the SDK reconnects and retries that request once. This is recovery from a closed socket, not a retry policy: a request that reached the server and failed is never replayed, so behavior stays identical to Go and JS, which perform no retries.
 - **Timeout**: set on the connection and applied to connect, send and read, defaulting to 5 seconds, matching Go and JS.
 - **TLS verification**: `ssl.create_default_context()` verifies certificates and hostnames. It is never disabled, and no option is exposed to disable it.
-- **Redirects are never followed**. A Yily API never needs to redirect a client, and following a redirect after a misconfigured reverse proxy could send the `Authorization` header to another host. A `3xx` response raises an `APIError` naming the `Location` target, so the user can fix `base_url`. This is stricter than Go and JS; see open question 2.
+- **Redirects**: followed, with the token protected. See §10.3.
 - **No automatic retries**: neither the Go nor the JS SDK retries, so this one does not either.
 - **HTTPS**: required outside local development, so PATs and values are protected in transit.
 - **No logging of secrets**: the SDK returns values to the caller and never logs, caches or persists them. It does not log anything by default.
 - **Token revocation**: a password recovery on the server revokes every PAT. Applications then receive `UNAUTHORIZED` and need a new token.
 
-### 10.3. Proxy support
+### 10.3. Redirects
+
+The SDK follows redirects, as the Go and JS SDKs do, and reproduces Go's safety rule rather than Python's default behavior:
+
+1. A `3xx` response carrying a `Location` header is followed, up to **10 hops**, matching Go's limit. Beyond that an `APIError` is raised.
+2. `Authorization` is carried over **only** when the target is the same host as the previous request, or a subdomain of it. This is Go's `isDomainOrSubdomain` rule. On any other host the header is dropped, so the PAT is never sent to a third party.
+3. `Authorization` is also dropped when the scheme downgrades from `https` to `http`, so a redirect cannot push the token onto a plaintext connection.
+4. A `303`, or a `301`/`302` answering a `POST`, becomes a `GET` with no body, as HTTP requires. The batch endpoint is a `POST`, so a redirecting instance would turn it into a `GET` the API does not serve; the resulting `404`/`405` surfaces as an `APIError`, which is the correct signal that `base_url` points at the wrong place.
+
+This hop is implemented in the SDK rather than delegated, because `urllib.request` forwards `Authorization` across hosts (§10.1) and `http.client` does not follow redirects at all. Handling it explicitly is what makes the Go rule reproducible.
+
+In practice a correctly configured Yily instance never redirects. The common case is a `base_url` of `http://…` in front of a proxy that redirects to `https://…`: the first request has already travelled in plaintext, so the SDK drops the token on the hop and the request fails with `UNAUTHORIZED`, pointing the user at the real problem instead of silently succeeding.
+
+### 10.4. Proxy support
 
 Go's `http.DefaultTransport` honors `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` through `ProxyFromEnvironment`. `http.client` has no equivalent, so the SDK restores parity using `urllib.request.getproxies()`, which is standard library and reads the same variables (plus the system proxy configuration on Windows and macOS):
 
@@ -424,7 +443,7 @@ The suite mirrors the existing Go and JS tests so the three SDKs are checked aga
 - Missing variables and empty values.
 - Every conversion type, including the boundary cases of the JS tests (64-bit limits, `nan`/`inf`, Go duration grammar).
 - API errors with and without an envelope, 401/404 mapping, network failures and timeouts.
-- Redirect refusal, asserting that the `Location` target is reported and never requested.
+- Redirect following: the hop is performed, the 10-hop limit is enforced, `Authorization` is carried over on a same-host or subdomain target, and **dropped** on any other host and on an `https` to `http` downgrade. The cross-host case asserts on the headers recorded by a second test server.
 - Timeout handling, using a handler that sleeps past the configured timeout.
 - **Connection reuse**: several sequential calls on one client reach the server over a single TCP connection, asserted on the recorded source ports.
 - **Stale-connection recovery**: a server that closes an idle keep-alive connection causes exactly one transparent reconnection, and a request that already reached the server is never replayed.
@@ -519,11 +538,33 @@ Any item from section 14 is scheduled only after maintainers approve it, and nev
 ## 16. Open Questions
 
 1. **Batches above 1,000 variables.** The server accepts at most 1,000 selections per request, and neither existing SDK splits larger batches, so `get_all` on a very large environment gets a 400 error. Should all SDKs split batches, or is this limit acceptable?
-2. **Redirect handling.** The Go SDK uses `http.DefaultTransport`, which follows redirects while stripping `Authorization` on a cross-host hop; `fetch` follows them too. This proposal refuses every `3xx` instead, which is stricter but diverges from both SDKs. Should the Python SDK follow the others, or should all three stop following redirects?
-3. **Cancellation mechanism.** Guidelines §8 require cancellation through the language's context or cancellation mechanism. Python's synchronous standard library has no `context.Context` equivalent; a per-call `timeout` is the closest match. Is that sufficient for parity, or should the SDK accept an explicit cancellation object?
-4. **Minimum Python version**: 3.11, or 3.10 with compatibility shims?
-5. **Package name**: `yily-sdk` on PyPI, or `yily-sdk-python` to match the repository name?
-6. **Which topics from section 14**, if any, should be part of the first releases?
+2. **Cancellation mechanism.** Detailed below.
+3. **Minimum Python version**: 3.11, or 3.10 with compatibility shims?
+4. **Package name**: `yily-sdk` on PyPI, or `yily-sdk-python` to match the repository name?
+5. **Which topics from section 14**, if any, should be part of the first releases?
+
+### 16.1. Cancellation: the problem, the proposed answer, and the alternative
+
+**The problem.** Guidelines §8 require request cancellation through the language's context or cancellation mechanism. Go passes a `context.Context` to every method and JS passes an `AbortSignal`, so both can abort a request already in flight. Synchronous Python has no equivalent: `http.client` accepts a timeout, which is a limit fixed in advance, not a stop button. An application receiving `SIGTERM` during a `load()` can abort immediately in Go, but must wait for the timeout to expire in Python.
+
+**Proposed answer: the per-call timeout, with no cancellation object.**
+
+The timeout is the closest standard-library match, it already satisfies the configurable-timeout part of §8, and it keeps the four-method API unchanged. The cost is bounded and small for this SDK: configuration is read at startup, `get` and `load` perform one request and `get_all` two, so the worst case is a single timeout — 5 seconds by default, and the application chooses that number. Applications needing a tighter shutdown budget lower `timeout` in `Config`.
+
+**Alternative: accept an explicit cancellation object.**
+
+`Config` or each method would take a `threading.Event`; the SDK would close the socket when it is set, aborting the request in flight.
+
+| | Per-call timeout (proposed) | Explicit cancellation object |
+|---|---|---|
+| Aborts a request in flight | No — waits for the timeout | Yes |
+| Worst-case shutdown delay | the configured timeout | immediate |
+| API surface | unchanged | one extra parameter on `Config` or on all four methods |
+| Implementation | none beyond the timeout | a watcher thread or a `selectors` loop around the socket, plus its own failure modes |
+| Conceptual parity with Go and JS | partial: bounded wait, no explicit cancel | close: an object that aborts |
+| Fits §10 minimalism | yes | adds machinery for a case that is rare in a startup-time SDK |
+
+**What we would like decided.** We propose shipping the timeout only, and adding a cancellation object later if real usage shows the shutdown delay matters. If maintainers consider §8 to require an explicit cancellation primitive for parity, we will add the `threading.Event` variant to the core rather than leaving it to section 14.
 
 ## 17. Design Principles
 
