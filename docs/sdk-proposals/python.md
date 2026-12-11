@@ -38,7 +38,7 @@ Out of scope, with no later phase: creating, updating or deleting variables, and
 | §5 | One `POST` batch request; 1–1000 selections; no duplicates | Section 7 |
 | §6 | Per-field version selection through mapping metadata | `yily.Var("NAME", version=N)`, section 8 |
 | §7 | Convert, then assign only if every conversion succeeds | Section 8.2 |
-| §8 | **Standard HTTP client, no additional HTTP dependencies** | `urllib.request`, section 10 |
+| §8 | **Standard HTTP client, no additional HTTP dependencies** | `http.client`, section 10 |
 | §8 | Configurable timeout (5 s default), cancellation, explicit errors | Sections 6, 9, 10 |
 | §8 | Values never logged or persisted | Section 10 |
 | §9 | Tests use the language's **standard HTTP test server** | `http.server.ThreadingHTTPServer`, section 11 |
@@ -53,8 +53,11 @@ Behavioral parity with Go and JS:
 | All active values | `GetAll(ctx)` | `getAll()` | `get_all()` |
 | Typed loading | `Load(ctx, &struct)` + `yily` tags | `load(schema)` | `load(DataclassType)` + `yily.Var` |
 | Default timeout | 5 s | 5000 ms | 5.0 s |
-| Custom transport | `*http.Client` | `fetch` | `urllib.request.OpenerDirector` |
-| Cancellation | `context.Context` | `AbortSignal` | per-call `timeout` (see open question 2) |
+| Custom transport | `*http.Client` | `fetch` | `http.client.HTTPConnection` |
+| Connection reuse | pooled by `http.DefaultTransport` | pooled by `fetch` | persistent keep-alive connection |
+| Proxy from environment | `http.ProxyFromEnvironment` | runtime-dependent | `urllib.request.getproxies()` + `set_tunnel()` |
+| Redirects | followed, `Authorization` stripped cross-host | followed | **never followed** (see open question 2) |
+| Cancellation | `context.Context` | `AbortSignal` | per-call `timeout` (see open question 3) |
 | Errors | sentinel errors + `*APIError` | `YilyError` with `code` + `APIError` | `YilyError` with `code` + `APIError` |
 
 ## 4. Repository and Structure
@@ -73,7 +76,7 @@ The SDK lives in a dedicated repository: `github.com/yannick2009/yily-sdk-python
 │       ├── py.typed         # PEP 561 marker: the package ships type hints
 │       ├── _config.py       # Config validation and base URL normalization
 │       ├── _client.py       # Client: get, get_version, get_all, load
-│       ├── _http.py         # Request building, envelope parsing, error mapping
+│       ├── _http.py         # Persistent connection, request building, envelope parsing
 │       ├── _loader.py       # Dataclass inspection and field mapping
 │       ├── _convert.py      # String to Python type conversion, duration parser
 │       ├── _utils.py        # Variable name normalization
@@ -104,7 +107,7 @@ class Config:
     environment_id: str
     token: str
     timeout: float = 5.0
-    http_client: urllib.request.OpenerDirector | None = None
+    http_client: http.client.HTTPConnection | None = None
 
 
 class Client:
@@ -140,7 +143,9 @@ with yily.Client(config) as client:
 
 The application reads `os.environ` and passes the value explicitly. The SDK itself never reads environment variables, as required by guidelines §4.
 
-A `Client` is immutable after construction and safe to share across threads: the opener is built once and never mutated, and `urllib` creates a new connection per request, so no connection state is shared. The context manager is a no-op for the default transport; when `http_client` is provided, the SDK never closes it — its owner does.
+A `Client` is immutable after construction. It holds one persistent connection, which `http.client` does not make thread-safe, so the client serializes requests behind an internal lock; sharing one client across threads is therefore safe but not concurrent. Applications needing real parallelism create one client per thread.
+
+`close()` releases the connection, and the context manager calls it on exit. When `http_client` is provided, the SDK uses it but never closes it — its owner does.
 
 ## 6. Configuration and Authentication
 
@@ -320,7 +325,7 @@ As in the Go and JS SDKs:
 - When the body is not a valid envelope, the error falls back to the HTTP status and reason phrase.
 - Network failures and timeouts raise `YilyError` with `REQUEST_FAILED`, chaining the original exception through `__cause__`.
 
-`urllib.error.HTTPError` is a subclass of `URLError` and carries the response body, so it is caught first and mapped to `APIError`; remaining `URLError` and `TimeoutError` instances become `REQUEST_FAILED`.
+With `http.client`, a non-2xx response is an ordinary `HTTPResponse` rather than an exception, so the status is read from `response.status` and mapped to `APIError`. Transport-level failures — `OSError` and its `ConnectionError` and `TimeoutError` subclasses, plus `http.client.HTTPException` — become `REQUEST_FAILED` after the single reconnection attempt described in section 10.2.
 
 ```python
 try:
@@ -335,39 +340,76 @@ except yily.YilyError as error:
 
 ## 10. HTTP Transport and Security
 
-Guidelines §8 require the language's standard HTTP client with no additional HTTP dependencies. The SDK therefore uses **`urllib.request`** from the standard library.
+Guidelines §8 require the language's standard HTTP client with no additional HTTP dependencies. The standard library offers two layers: `urllib.request`, and the `http.client` module it is built on. The SDK uses **`http.client`**, because it is the layer that reuses connections.
+
+### 10.1. Why `http.client` rather than `urllib.request`
+
+Measured against a local `ThreadingHTTPServer`, three sequential requests produce:
+
+| Transport | TCP connections opened |
+|---|---|
+| `urllib.request` | **3** (one per request) |
+| `http.client`, connection reused | **1** |
+
+`urllib.request` sets `Connection: close` on every request, so it cannot keep a connection alive. `http.client` speaks HTTP/1.1 keep-alive and reuses the socket, matching Go's `http.DefaultTransport` and the JS SDK's `fetch`. Using it keeps the SDK dependency-free *and* achieves connection parity with the other SDKs.
+
+A second benefit: `http.client` never follows redirects, whereas `urllib.request` follows them by default. The refusal of `3xx` responses is therefore a property of the transport rather than a handler installed to disable a default.
+
+The one capability `http.client` lacks is proxy discovery, which §10.3 restores explicitly.
+
+### 10.2. Transport
 
 ```python
-opener = urllib.request.build_opener(
-    urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-    _NoRedirectHandler(),
+connection = http.client.HTTPSConnection(
+    host, port,
+    timeout=timeout,
+    context=ssl.create_default_context(),
 )
 
-request = urllib.request.Request(
-    url,
-    data=json.dumps(payload).encode(),
-    method="POST",
-    headers={
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    },
-)
-
-with opener.open(request, timeout=timeout) as response:
+with self._lock:
+    connection.request(
+        "POST", path,
+        body=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    response = connection.getresponse()
     body = response.read()
 ```
 
 - **No additional dependency**: the SDK has zero runtime dependencies.
-- **Timeout**: passed per call to `opener.open`, defaulting to 5 seconds, matching Go and JS.
+- **Connection reuse**: one connection per client, kept alive across calls and closed by `close()`.
+- **Stale connections**: a server or proxy may close an idle keep-alive connection. When a request fails with `http.client.RemoteDisconnected`, `BadStatusLine` or `ConnectionError` **before any response byte is read**, the SDK reconnects and retries that request once. This is recovery from a closed socket, not a retry policy: a request that reached the server and failed is never replayed, so behavior stays identical to Go and JS, which perform no retries.
+- **Timeout**: set on the connection and applied to connect, send and read, defaulting to 5 seconds, matching Go and JS.
 - **TLS verification**: `ssl.create_default_context()` verifies certificates and hostnames. It is never disabled, and no option is exposed to disable it.
-- **Redirects are not followed**. This differs from `urllib`'s default, which follows them, so the SDK installs a handler that refuses every `3xx`. A Yily API never needs to redirect a client, and following a redirect after a misconfigured reverse proxy could send the `Authorization` header to another host. A `3xx` response raises an `APIError` naming the `Location` target, so the user can fix `base_url`.
+- **Redirects are never followed**. A Yily API never needs to redirect a client, and following a redirect after a misconfigured reverse proxy could send the `Authorization` header to another host. A `3xx` response raises an `APIError` naming the `Location` target, so the user can fix `base_url`. This is stricter than Go and JS; see open question 2.
 - **No automatic retries**: neither the Go nor the JS SDK retries, so this one does not either.
 - **HTTPS**: required outside local development, so PATs and values are protected in transit.
 - **No logging of secrets**: the SDK returns values to the caller and never logs, caches or persists them. It does not log anything by default.
 - **Token revocation**: a password recovery on the server revokes every PAT. Applications then receive `UNAUTHORIZED` and need a new token.
 
-**Known trade-off.** `urllib` opens a new connection per request and does not pool connections, unlike `httpx` or `requests`. For this SDK the cost is small: `get`, `get_version` and `load` each perform a single request, and `get_all` performs two. Applications that read configuration once at startup are unaffected. Applications polling Yily in a loop can pass their own `OpenerDirector` through `http_client`. Choosing the standard library follows guidelines §8 and §10, and a dependency-free package is worth the lost pooling.
+### 10.3. Proxy support
+
+Go's `http.DefaultTransport` honors `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` through `ProxyFromEnvironment`. `http.client` has no equivalent, so the SDK restores parity using `urllib.request.getproxies()`, which is standard library and reads the same variables (plus the system proxy configuration on Windows and macOS):
+
+```python
+proxies = urllib.request.getproxies()
+proxy = proxies.get("https") if scheme == "https" else proxies.get("http")
+
+if proxy and not urllib.request.proxy_bypass(host):
+    parsed = urllib.parse.urlsplit(proxy)
+    connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout, context=ssl_context)
+    connection.set_tunnel(host, port)
+else:
+    connection = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
+```
+
+`set_tunnel` issues a `CONNECT`, so TLS is still terminated at the Yily instance and the proxy never sees the PAT or any value.
+
+Reading these variables does not conflict with guidelines §4, which forbids an SDK from loading its **credentials** — base URL, environment ID and token — from the environment. Those three still come from `Config` only. Proxy configuration is network plumbing, and honoring it is what Go already does.
 
 ## 11. Testing
 
@@ -382,8 +424,10 @@ The suite mirrors the existing Go and JS tests so the three SDKs are checked aga
 - Missing variables and empty values.
 - Every conversion type, including the boundary cases of the JS tests (64-bit limits, `nan`/`inf`, Go duration grammar).
 - API errors with and without an envelope, 401/404 mapping, network failures and timeouts.
-- Redirect refusal.
+- Redirect refusal, asserting that the `Location` target is reported and never requested.
 - Timeout handling, using a handler that sleeps past the configured timeout.
+- **Connection reuse**: several sequential calls on one client reach the server over a single TCP connection, asserted on the recorded source ports.
+- **Stale-connection recovery**: a server that closes an idle keep-alive connection causes exactly one transparent reconnection, and a request that already reached the server is never replayed.
 - `load` never returning a partially loaded object.
 
 Tools: `pytest` as the test runner, with no HTTP mocking dependency. Static checks use `mypy --strict` and `ruff`. The CI matrix covers every supported Python version on Linux, with one macOS and one Windows job. An integration job runs the examples against the official Yily Docker image (`deploy/docker`).
@@ -466,7 +510,7 @@ The core comes first and must match the Go and JS SDKs before anything else is a
 
 | Phase | Content | Release |
 |---|---|---|
-| **1. Foundation** | Repository setup (`pyproject.toml`, `ruff`, `mypy --strict`, CI), configuration validation, `urllib` transport, envelope parsing, error classes and codes. | — |
+| **1. Foundation** | Repository setup (`pyproject.toml`, `ruff`, `mypy --strict`, CI), configuration validation, `http.client` transport with keep-alive and proxy support, envelope parsing, error classes and codes. | — |
 | **2. Core parity** | `get`, `get_version`, `get_all`, `load` for dataclasses with the full conversion grammar. Test suite mirroring the Go and JS tests. README. | `0.1.0` |
 | **3. Stable release** | Integration tests against the Docker image, documentation site, PyPI Trusted Publishing, API freeze. | `1.0.0` |
 
@@ -475,10 +519,11 @@ Any item from section 14 is scheduled only after maintainers approve it, and nev
 ## 16. Open Questions
 
 1. **Batches above 1,000 variables.** The server accepts at most 1,000 selections per request, and neither existing SDK splits larger batches, so `get_all` on a very large environment gets a 400 error. Should all SDKs split batches, or is this limit acceptable?
-2. **Cancellation mechanism.** Guidelines §8 require cancellation through the language's context or cancellation mechanism. Python's synchronous standard library has no `context.Context` equivalent; a per-call `timeout` is the closest match. Is that sufficient for parity, or should the SDK accept an explicit cancellation object?
-3. **Minimum Python version**: 3.11, or 3.10 with compatibility shims?
-4. **Package name**: `yily-sdk` on PyPI, or `yily-sdk-python` to match the repository name?
-5. **Which topics from section 14**, if any, should be part of the first releases?
+2. **Redirect handling.** The Go SDK uses `http.DefaultTransport`, which follows redirects while stripping `Authorization` on a cross-host hop; `fetch` follows them too. This proposal refuses every `3xx` instead, which is stricter but diverges from both SDKs. Should the Python SDK follow the others, or should all three stop following redirects?
+3. **Cancellation mechanism.** Guidelines §8 require cancellation through the language's context or cancellation mechanism. Python's synchronous standard library has no `context.Context` equivalent; a per-call `timeout` is the closest match. Is that sufficient for parity, or should the SDK accept an explicit cancellation object?
+4. **Minimum Python version**: 3.11, or 3.10 with compatibility shims?
+5. **Package name**: `yily-sdk` on PyPI, or `yily-sdk-python` to match the repository name?
+6. **Which topics from section 14**, if any, should be part of the first releases?
 
 ## 17. Design Principles
 
